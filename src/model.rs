@@ -429,6 +429,20 @@ impl Tab {
         Ok(())
     }
 
+    /// Keep fullscreen across a focus change. `carry` is the flag from
+    /// the pane we moved away from; a tab that is already fullscreen
+    /// stays fullscreen. When fullscreen is on, the focused pane is
+    /// resized to the whole area.
+    pub fn carry_zoom(&mut self, carry: bool, size: (u16, u16)) -> Result<()> {
+        if carry {
+            self.zoomed = true;
+        }
+        if self.zoomed {
+            self.apply_layout(size)?;
+        }
+        Ok(())
+    }
+
     /// Split the focused pane, focusing the new bottom/right shell.
     /// Ignored when the pane is too small to split.
     pub fn split(&mut self, dir: SplitDir, size: (u16, u16), config: &Config) -> Result<()> {

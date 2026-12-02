@@ -1689,16 +1689,21 @@ pub fn handle_input(
                     InputAction::FocusNext => {
                         let session = &mut sessions[*active];
                         let tab = &mut session.tabs[session.active_tab];
-                        let _ = tab.set_zoom(false, size);
+                        let zoomed = tab.zoomed;
                         tab.focus_next();
+                        // Cycling panes keeps fullscreen on the pane that
+                        // receives focus.
+                        tab.carry_zoom(zoomed, size)?;
                     }
                     InputAction::FocusDir(dir) => {
                         let session = &mut sessions[*active];
-                        session.tabs[session.active_tab].set_zoom(false, size)?;
+                        let zoomed = session.tabs[session.active_tab].zoomed;
                         let moved = session.tabs[session.active_tab].focus_dir(dir, size)?;
                         // At the tab's edge, left/right jump to the
                         // neighboring tab (wrapping) and land on the pane
-                        // nearest the edge we came in over.
+                        // nearest the edge we came in over. Fullscreen
+                        // stays on: the tab we leave keeps it, and the
+                        // pane we land on takes the whole area.
                         if !moved {
                             let count = session.tabs.len();
                             match dir {
@@ -1714,6 +1719,10 @@ pub fn handle_input(
                                 }
                                 NavDir::Up | NavDir::Down => {}
                             }
+                        }
+                        let crossed = !moved && matches!(dir, NavDir::Left | NavDir::Right);
+                        if moved || crossed {
+                            session.tabs[session.active_tab].carry_zoom(zoomed, size)?;
                         }
                     }
                     InputAction::Manager(overlay) => {
@@ -1876,6 +1885,11 @@ pub fn handle_input(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    use crate::config::{Binding, BindingAction, Config};
+    use crate::model::{SplitDir, Tab};
+    use crate::render::{BarPosition, Chrome};
+    use crossterm::style::Color;
 
     fn session(name: &str, agent: bool, age_secs: u64) -> Session {
         Session {
@@ -2211,5 +2225,128 @@ mod tests {
                 MouseEvent::Release { cb: 0, x: 8, y: 4 },
             ]
         );
+    }
+
+    const AREA: (u16, u16) = (80, 24);
+
+    fn nav_config() -> Config {
+        let shell = ["/bin/true", "/usr/bin/true"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .unwrap()
+            .to_string();
+        let bind = |byte: u8, action: InputAction| Binding {
+            seq: vec![byte],
+            action: BindingAction::Control(action),
+        };
+        Config {
+            bindings: vec![
+                bind(0x06, InputAction::Fullscreen),             // ctrl+f
+                bind(0x11, InputAction::FocusDir(NavDir::Left)), // ctrl+q
+                bind(0x14, InputAction::FocusNext),              // ctrl+t
+            ],
+            pins: Vec::new(),
+            accent: Color::Reset,
+            active_background: Color::Reset,
+            active_foreground: None,
+            agent_finished_background: Color::Reset,
+            agent_finished_foreground: None,
+            agent_working_background: None,
+            agent_working_foreground: None,
+            agent_menu_working_foreground: None,
+            agent_menu_finished_foreground: None,
+            envs: Vec::new(),
+            shell: Some(shell),
+            start_dir: None,
+            scrollback_lines: 100,
+            select_copy: false,
+            bar_position: BarPosition::Hidden,
+            tab_bar_position: BarPosition::Hidden,
+            agent_bar_position: BarPosition::Hidden,
+            bar_background: None,
+            agent_bar_background: None,
+            bar_foreground: None,
+            agent_bar_foreground: None,
+        }
+    }
+
+    fn press(byte: u8, sessions: &mut Vec<Session>, active: &mut usize, config: &Config) {
+        let mut mode = Mode::Running;
+        let mut select = SelectState::default();
+        let screen = Chrome {
+            content: AREA,
+            content_y: 0,
+            session_row: None,
+            session_rows: 0,
+            tab_row: None,
+            tab_rows: 0,
+            agent_row: None,
+            agent_rows: 0,
+        };
+        handle_input(
+            &[byte],
+            &mut mode,
+            sessions,
+            active,
+            screen,
+            config,
+            &mut select,
+        )
+        .unwrap();
+    }
+
+    fn grid(pane: &crate::model::Pane) -> (u16, u16) {
+        (pane.term.cols().unwrap(), pane.term.rows().unwrap())
+    }
+
+    #[test]
+    fn fullscreen_follows_focus_inside_a_tab() {
+        let config = nav_config();
+        let mut session = Session::new(AREA, "work".to_string(), &config).unwrap();
+        session.tabs[0]
+            .split(SplitDir::Vertical, AREA, &config)
+            .unwrap();
+        let mut sessions = vec![session];
+        let mut active = 0;
+        press(0x06, &mut sessions, &mut active, &config); // fullscreen
+
+        let tab = &sessions[0].tabs[0];
+        let left = tab.layout.panes()[0].id;
+        let right = tab.layout.panes()[1].id;
+        assert!(tab.zoomed);
+        assert_eq!(tab.focused, right);
+
+        press(0x11, &mut sessions, &mut active, &config); // focus left
+        let tab = &sessions[0].tabs[0];
+        assert!(tab.zoomed, "navigating left keeps fullscreen");
+        assert_eq!(tab.focused, left);
+        assert_eq!(grid(tab.layout.pane(left).unwrap()), AREA);
+
+        press(0x14, &mut sessions, &mut active, &config); // focus next
+        let tab = &sessions[0].tabs[0];
+        assert!(tab.zoomed, "cycling focus keeps fullscreen");
+        assert_eq!(tab.focused, right);
+        assert_eq!(grid(tab.layout.pane(right).unwrap()), AREA);
+    }
+
+    #[test]
+    fn fullscreen_follows_focus_across_tabs() {
+        let config = nav_config();
+        let mut session = Session::new(AREA, "work".to_string(), &config).unwrap();
+        session
+            .tabs
+            .push(Tab::new(AREA, "other".to_string(), &config).unwrap());
+        session.active_tab = 1;
+        let mut sessions = vec![session];
+        let mut active = 0;
+        press(0x06, &mut sessions, &mut active, &config); // fullscreen the second tab
+
+        press(0x11, &mut sessions, &mut active, &config); // focus left, into the first tab
+        let session = &sessions[0];
+        assert_eq!(session.active_tab, 0);
+        assert!(session.tabs[1].zoomed, "the tab we left stays fullscreen");
+        assert!(session.tabs[0].zoomed, "the tab we entered is fullscreen");
+        let focused = session.tabs[0].focused;
+        assert_eq!(grid(session.tabs[0].layout.pane(focused).unwrap()), AREA);
     }
 }
